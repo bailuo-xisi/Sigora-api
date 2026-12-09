@@ -15,6 +15,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -945,7 +946,7 @@ func codexQuotaWindowType(cycles []model.CodexQuotaCycle) string {
 }
 
 func CheckCodexQuotaAccess(c *gin.Context, userId int) *types.NewAPIError {
-	clearCodexQuotaBinding(c)
+	ClearCodexQuotaBinding(c)
 	if !operation_setting.CodexQuotaAllocationEnabled {
 		return nil
 	}
@@ -998,19 +999,74 @@ func CheckCodexQuotaAccess(c *gin.Context, userId int) *types.NewAPIError {
 }
 
 // IsCodexQuotaChannel identifies both native Codex channels and OpenAI-compatible
-// channels pointed at the configured CPA management service. CPA commonly exposes
-// Codex through the generic OpenAI channel type, so ChannelType alone is not enough.
+// channels pointed at the configured CPA management service when serving Codex
+// models. CPA commonly exposes multiple providers (such as Codex, Claude, and
+// Gemini) from the same origin, so matching the BaseURL origin alone is not enough.
 func IsCodexQuotaChannel(c *gin.Context) bool {
-	if common.GetContextKeyInt(c, constant.ContextKeyChannelType) == constant.ChannelTypeCodex {
+	channelType := common.GetContextKeyInt(c, constant.ContextKeyChannelType)
+	if channelType == constant.ChannelTypeCodex {
 		return true
 	}
-	return isCodexQuotaManagedProxyURL(common.GetContextKeyString(c, constant.ContextKeyChannelBaseUrl))
+	if !isCodexQuotaCompatibleChannelType(channelType) {
+		return false
+	}
+	if !isCodexQuotaManagedProxyURL(common.GetContextKeyString(c, constant.ContextKeyChannelBaseUrl)) {
+		return false
+	}
+	return isCodexQuotaModel(resolveEffectiveCodexQuotaModel(c))
 }
 
 // ShouldUseCodexQuotaAllocation reports whether the current request should be
 // admitted and accounted for by the percentage-based Codex quota pool.
 func ShouldUseCodexQuotaAllocation(c *gin.Context) bool {
 	return operation_setting.CodexQuotaAllocationEnabled && IsCodexQuotaChannel(c)
+}
+
+func isCodexQuotaCompatibleChannelType(channelType int) bool {
+	return channelType == constant.ChannelTypeOpenAI || channelType == constant.ChannelTypeCustom
+}
+
+func resolveEffectiveCodexQuotaModel(c *gin.Context) string {
+	originModel := strings.TrimSpace(common.GetContextKeyString(c, constant.ContextKeyOriginalModel))
+	if originModel == "" {
+		return ""
+	}
+	currentModel := strings.TrimSuffix(originModel, ratio_setting.CompactModelSuffix)
+	modelMapping := strings.TrimSpace(common.GetContextKeyString(c, constant.ContextKeyChannelModelMapping))
+	if modelMapping == "" || modelMapping == "{}" {
+		return currentModel
+	}
+	modelMap := make(map[string]string)
+	if err := common.Unmarshal([]byte(modelMapping), &modelMap); err != nil {
+		return currentModel
+	}
+	visited := map[string]bool{currentModel: true}
+	for {
+		mappedModel, exists := modelMap[currentModel]
+		mappedModel = strings.TrimSpace(mappedModel)
+		if !exists || mappedModel == "" || visited[mappedModel] {
+			break
+		}
+		visited[mappedModel] = true
+		currentModel = mappedModel
+	}
+	return currentModel
+}
+
+func isCodexQuotaModel(modelName string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(modelName))
+	if normalized == "" {
+		return false
+	}
+	baseName := normalized
+	if slashIdx := strings.LastIndex(normalized, "/"); slashIdx >= 0 {
+		provider := normalized[:slashIdx]
+		baseName = normalized[slashIdx+1:]
+		if provider != "" && provider != "openai" && provider != "codex" {
+			return false
+		}
+	}
+	return strings.Contains(baseName, "codex") || strings.HasPrefix(baseName, "gpt-")
 }
 
 func isCodexQuotaManagedProxyURL(rawBaseURL string) bool {
@@ -1071,7 +1127,7 @@ func bindCodexQuotaCycles(c *gin.Context, accountHash string, cycles []model.Cod
 	common.SetContextKey(c, constant.ContextKeyCodexQuotaCycleIds, cycleIds)
 }
 
-func clearCodexQuotaBinding(c *gin.Context) {
+func ClearCodexQuotaBinding(c *gin.Context) {
 	common.SetContextKey(c, constant.ContextKeyCodexQuotaAccountHash, "")
 	common.SetContextKey(c, constant.ContextKeyCodexQuotaCycleIds, nil)
 	common.SetContextKey(c, constant.ContextKeyCodexQuotaTracking, nil)

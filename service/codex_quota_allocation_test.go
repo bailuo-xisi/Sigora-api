@@ -32,17 +32,73 @@ func TestIsCodexQuotaChannelRecognizesCPAOpenAIChannel(t *testing.T) {
 	t.Setenv("SIGORA_QUOTA_MANAGEMENT_BASE_URL", "https://cpa.example/v0/management")
 	t.Setenv("SIGORA_QUOTA_MANAGEMENT_KEY", "management-key")
 
-	context, _ := gin.CreateTestContext(httptest.NewRecorder())
-	common.SetContextKey(context, constant.ContextKeyChannelType, constant.ChannelTypeOpenAI)
-	common.SetContextKey(context, constant.ContextKeyChannelBaseUrl, "https://cpa.example/v1")
-	assert.True(t, IsCodexQuotaChannel(context))
+	newCtx := func(channelType int, baseURL string, modelName string, modelMapping string) *gin.Context {
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		common.SetContextKey(ctx, constant.ContextKeyChannelType, channelType)
+		common.SetContextKey(ctx, constant.ContextKeyChannelBaseUrl, baseURL)
+		common.SetContextKey(ctx, constant.ContextKeyOriginalModel, modelName)
+		if modelMapping != "" {
+			common.SetContextKey(ctx, constant.ContextKeyChannelModelMapping, modelMapping)
+		}
+		return ctx
+	}
 
-	common.SetContextKey(context, constant.ContextKeyChannelBaseUrl, "https://openai.example/v1")
-	assert.False(t, IsCodexQuotaChannel(context))
+	// OpenAI-compatible CPA channels serving Codex/GPT models are tracked by Codex quota.
+	assert.True(t, IsCodexQuotaChannel(newCtx(constant.ChannelTypeOpenAI, "https://cpa.example/v1", "gpt-5.4", "")))
+	assert.True(t, IsCodexQuotaChannel(newCtx(constant.ChannelTypeOpenAI, "https://cpa.example/v1", "gpt-5.3-codex", "")))
+	assert.True(t, IsCodexQuotaChannel(newCtx(constant.ChannelTypeOpenAI, "https://cpa.example/v1", "openai/gpt-5.2-codex", "")))
+	assert.True(t, IsCodexQuotaChannel(newCtx(constant.ChannelTypeOpenAI, "https://cpa.example/v1", "codex-mini-latest", "")))
+	assert.True(t, IsCodexQuotaChannel(newCtx(constant.ChannelTypeCustom, "https://cpa.example/v1", "gpt-5.4", "")))
 
-	common.SetContextKey(context, constant.ContextKeyChannelType, constant.ChannelTypeCodex)
-	common.SetContextKey(context, constant.ContextKeyChannelBaseUrl, "")
-	assert.True(t, IsCodexQuotaChannel(context))
+	// Claude, Gemini, or empty models on CPA must NOT be treated as Codex quota channels,
+	// even when they share the same CPA BaseURL origin.
+	assert.False(t, IsCodexQuotaChannel(newCtx(constant.ChannelTypeAnthropic, "https://cpa.example", "claude-opus-4-6", "")))
+	assert.False(t, IsCodexQuotaChannel(newCtx(constant.ChannelTypeAnthropic, "https://cpa.example/v1", "gpt-5.4", "")))
+	assert.False(t, IsCodexQuotaChannel(newCtx(constant.ChannelTypeGemini, "https://cpa.example", "gemini-2.5-pro", "")))
+	assert.False(t, IsCodexQuotaChannel(newCtx(constant.ChannelTypeOpenAI, "https://cpa.example/v1", "claude-opus-4-6", "")))
+	assert.False(t, IsCodexQuotaChannel(newCtx(constant.ChannelTypeOpenAI, "https://cpa.example/v1", "anthropic/claude-sonnet-4-6", "")))
+	assert.False(t, IsCodexQuotaChannel(newCtx(constant.ChannelTypeOpenAI, "https://cpa.example/v1", "gemini-2.5-pro", "")))
+	assert.False(t, IsCodexQuotaChannel(newCtx(constant.ChannelTypeOpenAI, "https://cpa.example/v1", "", "")))
+	assert.False(t, IsCodexQuotaChannel(newCtx(constant.ChannelTypeCustom, "https://cpa.example/v1", "claude-sonnet-4-6", "")))
+
+	// Model mapping resolves to the upstream model before deciding whether it is Codex.
+	assert.False(t, IsCodexQuotaChannel(newCtx(constant.ChannelTypeOpenAI, "https://cpa.example/v1", "my-model", `{"my-model":"claude-sonnet-4-6"}`)))
+	assert.True(t, IsCodexQuotaChannel(newCtx(constant.ChannelTypeOpenAI, "https://cpa.example/v1", "my-model", `{"my-model":"gpt-5.3-codex"}`)))
+
+	// Non-CPA OpenAI channels are not Codex quota channels.
+	assert.False(t, IsCodexQuotaChannel(newCtx(constant.ChannelTypeOpenAI, "https://openai.example/v1", "gpt-5.4", "")))
+
+	// Native Codex channels are always Codex quota channels.
+	assert.True(t, IsCodexQuotaChannel(newCtx(constant.ChannelTypeCodex, "", "", "")))
+}
+
+func TestShouldUseCodexQuotaAllocationDoesNotAffectClaudeOnCPA(t *testing.T) {
+	t.Setenv("SIGORA_QUOTA_MANAGEMENT_BASE_URL", "https://cpa.example/v0/management")
+	t.Setenv("SIGORA_QUOTA_MANAGEMENT_KEY", "management-key")
+
+	originalEnabled := operation_setting.CodexQuotaAllocationEnabled
+	operation_setting.CodexQuotaAllocationEnabled = true
+	t.Cleanup(func() {
+		operation_setting.CodexQuotaAllocationEnabled = originalEnabled
+	})
+
+	anthropicCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	common.SetContextKey(anthropicCtx, constant.ContextKeyChannelType, constant.ChannelTypeAnthropic)
+	common.SetContextKey(anthropicCtx, constant.ContextKeyChannelBaseUrl, "https://cpa.example")
+	common.SetContextKey(anthropicCtx, constant.ContextKeyOriginalModel, "claude-opus-4-6")
+	assert.False(t, ShouldUseCodexQuotaAllocation(anthropicCtx))
+
+	openAIClaudeCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	common.SetContextKey(openAIClaudeCtx, constant.ContextKeyChannelType, constant.ChannelTypeOpenAI)
+	common.SetContextKey(openAIClaudeCtx, constant.ContextKeyChannelBaseUrl, "https://cpa.example/v1")
+	common.SetContextKey(openAIClaudeCtx, constant.ContextKeyOriginalModel, "claude-sonnet-4-6")
+	assert.False(t, ShouldUseCodexQuotaAllocation(openAIClaudeCtx))
+
+	openAICodexCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	common.SetContextKey(openAICodexCtx, constant.ContextKeyChannelType, constant.ChannelTypeOpenAI)
+	common.SetContextKey(openAICodexCtx, constant.ContextKeyChannelBaseUrl, "https://cpa.example/v1")
+	common.SetContextKey(openAICodexCtx, constant.ContextKeyOriginalModel, "gpt-5.4")
+	assert.True(t, ShouldUseCodexQuotaAllocation(openAICodexCtx))
 }
 
 func TestCodexQuotaAllocationBypassesNumericBilling(t *testing.T) {

@@ -207,6 +207,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			logger.LogInfo(c, "Codex 百分比额度分配已启用，跳过用户数字额度预扣费")
 		} else {
 			relayInfo.UseCodexQuotaAllocation = false
+			service.ClearCodexQuotaBinding(c)
 			if !priceData.FreeModel && relayInfo.Billing == nil {
 				newAPIError = service.PreConsumeBilling(c, priceData.QuotaToPreConsume, relayInfo)
 				if newAPIError != nil {
